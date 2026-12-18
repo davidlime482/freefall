@@ -14,6 +14,7 @@ import Testing
         e.resolveOpen = { name in
             switch name.lowercased() {
             case "safari": return .app(path: "/Applications/Safari.app")
+            case "terminal": return .app(path: "/Applications/Terminal.app")
             case "fixtureapp": return .app(path: "/tmp/FixtureApp.app")
             case "downloads": return .folder(path: "/Homes/me/Downloads")
             default: return nil
@@ -126,6 +127,37 @@ import Testing
             #expect(!miss.ok && miss.error == (mode == .guide ? Executor.guideRefusal : "open_not_found") && e.postedCount == 0)
         }
         #expect(opens.calls.count == 2)
+    }
+
+    @Test func backgroundTerminalIsActivatedAndMustBeVisibleBeforeInput() {
+        let poster = RecordingPoster()
+        let opens = Opens()
+        let e = Executor(mode: .background, poster: poster)
+        var terminalVisible = false
+        e.resolveOpen = { $0.lowercased() == "terminal" ? .app(path: "/Applications/Terminal.app") : nil }
+        e.isTerminalAppPath = { $0 == "/Applications/Terminal.app" }
+        e.isTerminalProcess = { $0 == 4343 }
+        e.terminalIsVisible = { $0 == 4343 && terminalVisible }
+        e.runningPID = { $0 == "/Applications/Terminal.app" ? 4343 : nil }
+        e.performOpen = { target, activate in
+            opens.calls.append((target, activate))
+            return nil
+        }
+        e.preferAX = false
+
+        #expect(e.execute(.open(target: "Terminal"), mapping: nil).ok)
+        #expect(opens.calls.count == 1 && opens.calls[0].1)
+
+        let hiddenType = e.execute(.type(text: "whoami"), mapping: nil)
+        let hiddenSubmit = e.execute(.press(keys: ["return"]), mapping: nil)
+        #expect(!hiddenType.ok && hiddenType.error == Executor.terminalNotVisible)
+        #expect(!hiddenSubmit.ok && hiddenSubmit.error == Executor.terminalNotVisible)
+        #expect(poster.log.isEmpty)
+
+        terminalVisible = true
+        #expect(e.execute(.type(text: "whoami"), mapping: nil).ok)
+        #expect(e.execute(.press(keys: ["return"]), mapping: nil).ok)
+        #expect(poster.log.allSatisfy { $0.1 == .process(4343) })
     }
 
     /// Background mode stopped on step 1 with `no_target_app`: `open "Safari"`
