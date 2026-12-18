@@ -138,6 +138,36 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// Bundle identifiers of terminal apps that must be visible before input is sent.
+    static let terminalBundleIdentifiers: Set<String> = [
+        "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+        "dev.warp.warp-stable", "net.kovidgoyal.kitty", "org.alacritty",
+        "com.github.wez.wezterm", "co.zeit.hyper", "org.tabby",
+    ]
+    public var isTerminalProcess: (pid_t) -> Bool = { pid in
+        guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() else { return false }
+        return Self.terminalBundleIdentifiers.contains(id)
+    }
+    public var isTerminalAppPath: (String) -> Bool = { path in
+        guard let id = Bundle(url: URL(fileURLWithPath: path))?.bundleIdentifier?.lowercased() else { return false }
+        return Self.terminalBundleIdentifiers.contains(id)
+    }
+    /// A terminal is safe to target only when it is active and has an on-screen window.
+    public var terminalIsVisible: (pid_t) -> Bool = { pid in
+        guard Apps.frontmost?.processIdentifier == pid,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isHidden,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        return windows.contains { window in
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
+            else { return false }
+            return (bounds["Width"] ?? 0) > 0 && (bounds["Height"] ?? 0) > 0
+        }
+    }
+    static let terminalNotVisible = "terminal_not_visible: Terminal must be frontmost with an on-screen window before Freefall can send input"
     /// Private mode: the process instance capture is bound to (the app the
     /// user shares). The session sets it; nil falls back to the target app
     /// by name, taken once per command.
@@ -371,9 +401,11 @@ public final class Executor {
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
-    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
+                 beforeKey: (() -> Bool)? = nil, beforeEvent: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if let beforeEvent, !beforeEvent() { throw TargetLeftFront() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -427,19 +459,21 @@ public final class Executor {
         }
 
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        let terminal = isTerminalProcess(pid)
+        if terminal, !terminalIsVisible(pid) { return fail(Self.terminalNotVisible) }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
         }
         lastPID = pid
         launchingPath = nil  // a click on another app names where keys go now
-        if let selection, case .type(let text) = cmd {
+        if !terminal, let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         let app = AXNode.application(pid: pid)
 
         // AX first.
-        switch preferAX ? cmd : .wait(ms: 0) {
+        switch preferAX && !terminal ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -465,7 +499,9 @@ public final class Executor {
         // Fallback: events to the process; the real pointer stays put.
         let t = clock.now()
         do {
-            try postAll(planned, to: .process(pid))
+            try postAll(planned, to: .process(pid), beforeEvent: terminal ? { [unowned self] in self.terminalIsVisible(pid) } : nil)
+        } catch is TargetLeftFront {
+            return fail(Self.terminalNotVisible)
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
@@ -706,7 +742,8 @@ public final class Executor {
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
-    /// bring it forward (drive); background opens without taking focus.
+    /// bring it forward (drive and terminal apps); ordinary Background opens
+    /// do not take focus.
     /// Returns an error string or nil. Replaceable in tests.
     public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
         let ws = NSWorkspace.shared
@@ -758,8 +795,9 @@ public final class Executor {
     }
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
-    /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. Drive
+    /// Background opens without bringing ordinary apps forward; terminal apps
+    /// are activated so the user can see them before any input. Drive brings
+    /// apps forward. A session with a target app opens only that app. Drive
     /// reports only the opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
@@ -799,13 +837,19 @@ public final class Executor {
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
+        let terminal: Bool
+        if case .app(let path) = target {
+            terminal = isTerminalAppPath(path)
+        } else {
+            terminal = false
+        }
+        let activate = mode == .drive || (mode == .background && terminal)
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
-        // Background opens without bringing the app forward, so nothing says
-        // where the next keys go: a `press cmd+l` straight after `open
-        // "Safari"` came back as no_target_app, or went to the app used before.
-        // The app just opened is now the one that receives pointless commands
-        // (keys, typing) until a click names another.
+        if let err = performOpen(target, activate) { return fail(err) }
+        // Ordinary Background opens do not take focus, so nothing says where
+        // the next keys go: a `press cmd+l` straight after `open "Safari"` came
+        // back as no_target_app, or went to the app used before. The app just
+        // opened is now the one that receives keys until a click names another.
         if mode == .background, held.isEmpty {
             launchingPath = nil
             switch target {
@@ -909,6 +953,9 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        if mode == .background, isTerminalProcess(pid), !terminalIsVisible(pid) {
+            return fail(Self.terminalNotVisible)
+        }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
